@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Right-Run Action Game</title>
+  <style>
+    body { display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #f0f0f0; font-family: sans-serif; }
+    canvas { border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
+    .info { margin-top: 12px; font-size: 14px; color: #333; }
+  </style>
+</head>
+<body>
+  <h2>Right-Run Action Game</h2>
+  <canvas id="game" width="900" height="260"></canvas>
+  <div class="info">操作：Space / ↑ 跳躍，↓ / S 屈身，R 重新開始。</div>
+
+<script>
+(() => {
+  <script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // --- Sound Effect Engine ---
+  const actx = (window.AudioContext||window.webkitAudioContext) ? new (window.AudioContext||window.webkitAudioContext)() : null;
+  function beep(freq, dur=0.06, type='sine'){
+    if(!actx) return;
+    try {
+      const o=actx.createOscillator(), g=actx.createGain();
+      o.type = type; o.frequency.value = freq;
+      o.connect(g); g.connect(actx.destination);
+      g.gain.setValueAtTime(0, actx.currentTime);
+      g.gain.linearRampToValueAtTime(0.15, actx.currentTime + 0.01);
+      o.start();
+      g.gain.exponentialRampToValueAtTime(0.00001, actx.currentTime + dur);
+      o.stop(actx.currentTime + dur);
+    } catch (e) {
+      // Silently fail
+    }
+  }
+
+  // --- Game State ---
+  let running, speed, gravity, obstacles, particles, waters, sharks, spawnTimer, spawnInterval, frame, score, highScore, lastSwitchScore, mode, shootTimer, bullets, shootEnemies, goldOrb, player, scorePopups, canShoot;
+
+  // --- Player and Controls ---
+  const keys={};
+  function duck(state) {
+      if (mode === 'run') player.ducking = state;
+  }
+  window.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'Space' || e.code === 'ArrowUp') {
+        if (mode === 'run') {
+          jump();
+        } else if (mode === 'shoot' && canShoot) {
+          bullets.push({x:player.x+40, y:player.y+12, w:10, h:4});
+          beep(660, 0.04, 'square');
+          canShoot = false;
+        }
+      }
+      if (e.code === 'ArrowDown' || e.key.toLowerCase() === 's') duck(true);
+      if (e.key === 'r' || e.key === 'R') reset();
+  });
+  window.addEventListener('keyup', e => {
+      keys[e.code] = false;
+      if (e.code === 'ArrowDown' || e.key.toLowerCase() === 's') duck(false);
+      if (e.code === 'Space') {
+        canShoot = true;
+      }
+  });
+
+  function jump(){
+    if(!running || mode !== 'run') return;
+    if(player.onGround){
+      player.vy=player.jumpPower;
+      player.onGround=false;
+      player.ducking=false;
+      beep(440, 0.05, 'sine');
+    }
+  }
+
+  // --- Game Setup ---
+  function reset() {
+    running=true;
+    speed=4;
+    gravity=0.9;
+    obstacles=[];
+    particles=[];
+    waters=[];
+    sharks=[];
+    scorePopups = [];
+    canShoot = true;
+    spawnTimer=0;
+    spawnInterval=90;
+    frame=0;
+    score=0;
+    lastSwitchScore = 0;
+    highScore = Number(localStorage.getItem('run_high_score') || 0);
+    mode="run";
+    shootTimer=0;
+    bullets=[];
+    shootEnemies=[];
+    goldOrb=null;
+    spawnGoldOrb();
+    player = {x:60, y:H-48, w:36, h:44, vy:0, onGround:true, ducking:false, jumpPower:-17, color:'#1f2937'};
+  }
+
+  function randInt(a,b){ return Math.floor(Math.random()*(b-a+1))+a }
+
+  // --- Spawning Functions ---
+  function spawnGoldOrb() {
+    if (mode !== 'run') return;
+    goldOrb = {x: W + 50 + Math.random()*200, y: H-40, r: 18, glow: 0};
+  }
+  setInterval(() => { if(mode==="run" && Math.random()<0.007 && !goldOrb) spawnGoldOrb(); }, 300);
+
+  function spawnShootEnemy() {
+    if(mode!=="shoot") return;
+    shootEnemies.push({x: W+20, y: 40+Math.random()*140, w:32, h:32, dx:-4-Math.random()*2});
+  }
+  setInterval(spawnShootEnemy, 800);
+
+  function spawnObstacle(){
+    const r = Math.random();
+    if(r < 0.6){
+      const h = randInt(26,46);
+      obstacles.push({ type:'plant', x: W + 20, y: H - h - 20, w: randInt(18,28), h });
+    } else {
+      const y = H - 120; // BIRD FIX: No more high birds
+      obstacles.push({ type:'bird', x: W + 20, y, w:34, h:22, bob: Math.random()*Math.PI*2, low: true });
+    }
+  }
+
+  function spawnShark(){
+    if (mode !== 'water') return;
+    sharks.push({ x: W + 60, y: Math.random() * H, w: 80, h: 28, vx: -3 - Math.random()*2 });
+  }
+
+  // --- Collision and Bounds ---
+  function checkCollision(a,b){
+    return !(a.x+a.w<b.x || a.x>b.x+b.w || a.y+a.h<b.y || a.y>b.y+b.h);
+  }
+
+  function playerBounds(){
+    const w=player.w; const h=player.ducking?player.h*0.6:player.h;
+    return {x:player.x, y:player.y+(player.h-h), w:w, h:h};
+  }
+
+  // --- Update Logic per Mode ---
+  function updateRun() {
+    if (frame % 240 === 0) speed += 0.4; // Restore speed up
+
+    spawnTimer++;
+    if(spawnTimer>spawnInterval){
+      spawnObstacle();
+      spawnTimer=0;
+      spawnInterval=randInt(70,120);
+    }
+
+    player.vy+=gravity; player.y+=player.vy;
+    if(player.y>H-48){ player.y=H-48; player.vy=0; player.onGround=true; } else player.onGround=false;
+
+    for(let i=obstacles.length-1;i>=0;i--){
+      const o = obstacles[i];
+      o.x -= speed;
+      if(o.type === 'bird'){ o.bob += 0.08; o.y += Math.sin(o.bob)*1.5; } // Increase bird bobbing
+      if(o.x + o.w < -50) obstacles.splice(i,1);
+    }
+
+    if(goldOrb){
+      goldOrb.x-=speed; goldOrb.glow+=0.15;
+      const pb=playerBounds();
+      const dx=(pb.x+pb.w/2)-goldOrb.x; const dy=(pb.y+pb.h/2)-goldOrb.y;
+      if(dx*dx+dy*dy<(goldOrb.r+pb.w/2)**2){
+        beep(880, 0.1, 'triangle');
+        mode='shoot'; shootTimer=20*60; bullets=[]; shootEnemies=[]; goldOrb=null; return;
+      }
+      if(goldOrb.x<-100) goldOrb=null;
+    }
+
+    const pb=playerBounds();
+    for(const o of obstacles){
+      if(checkCollision(pb,o)){
+        if(o.type==='bird' && o.low && player.ducking) { /* safe */ }
+        else {
+          if(running) { beep(160, 0.2, 'square'); }
+          running=false; highScore=Math.max(highScore,score);
+          localStorage.setItem('run_high_score', highScore);
+        }
+      }
+    }
+  }
+
+  function updateWater() {
+    if(keys["ArrowUp"] || keys["KeyW"]) player.y-=4;
+    if(keys["ArrowDown"] || keys["KeyS"]) player.y+=4;
+    player.y=Math.max(0, Math.min(H-player.h, player.y));
+
+    if (Math.random() < 0.025) spawnShark();
+
+    for(let i=sharks.length-1; i>=0; i--) {
+        const s = sharks[i];
+        s.x += s.vx;
+        if (s.x + s.w < -20) {
+            sharks.splice(i, 1);
+        }
+        if (checkCollision(playerBounds(), s)) {
+            if(running) { beep(160, 0.2, 'square'); }
+            running = false;
+            highScore = Math.max(highScore, score);
+            localStorage.setItem('run_high_score', highScore);
+        }
+    }
+  }
+
+  function updateShootMode(){
+    shootTimer--;
+    // Firing logic moved to keydown event
+    if(keys["ArrowUp"] || keys["KeyW"]) player.y-=4;
+    if(keys["ArrowDown"] || keys["KeyS"]) player.y+=4;
+    player.y=Math.max(20, Math.min(H-player.h, player.y));
+
+    bullets.forEach(b=>b.x+=8); bullets=bullets.filter(b=>b.x<W+20);
+    shootEnemies.forEach(e=>e.x+=e.dx); shootEnemies=shootEnemies.filter(e=>e.x>-50);
+    bullets.forEach(b=>{ shootEnemies.forEach(e=>{ if(checkCollision(b,e)){
+      frame += 5 * 6;
+      scorePopups.push({text: '+5', x: e.x + e.w/2, y: e.y, life: 60, color: 'red'});
+      e.x=-999; b.x=9999;
+      beep(1200, 0.05, 'sawtooth');
+    } }) });
+    const pb=playerBounds();
+    for(const e of shootEnemies){ if(checkCollision(pb,e)){
+      if(running) beep(160, 0.2, 'square');
+      running=false; highScore=Math.max(highScore,score);
+      localStorage.setItem('run_high_score', highScore);
+    } }
+    if(shootTimer<=0){ mode='run'; }
+  }
+
+  // --- Main Update and Render Loop ---
+  function update() {
+    if (!running) return;
+    frame++;
+    score = Math.floor(frame / 6);
+
+    if (score > 0 && score % 100 === 0 && score !== lastSwitchScore) {
+        if (mode === 'run') {
+            mode = 'water'; obstacles = []; goldOrb = null; beep(200, 0.2, 'sine');
+        } else if (mode === 'water') {
+            mode = 'run'; sharks = []; beep(500, 0.2, 'sine');
+        }
+        lastSwitchScore = score;
+    }
+
+    if (mode === 'run') updateRun();
+    else if (mode === 'water') updateWater();
+    else if (mode === 'shoot') updateShootMode();
+
+    for(let i=particles.length-1;i>=0;i--){ const p=particles[i]; p.x+=p.vx; p.y+=p.vy; p.vy+=0.3; p.life--; if(p.life<=0) particles.splice(i,1); }
+    for(let i = scorePopups.length - 1; i >= 0; i--) {
+        const p = scorePopups[i];
+        p.y -= 0.5; p.life--;
+        if (p.life <= 0) scorePopups.splice(i, 1);
+    }
+  }
+
+  function render(){
+    ctx.clearRect(0,0,W,H);
+    const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#87CEEB'); g.addColorStop(1,'#cbe7ff');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+    if (mode === 'water') {
+        ctx.fillStyle = 'rgba(0, 80, 150, 0.5)';
+        ctx.fillRect(0, 0, W, H);
+        drawSharks();
+    } else {
+        drawGround();
+        drawObstacles();
+        drawGoldOrb();
+    }
+
+    drawPlayer();
+    drawParticles();
+    drawScorePopups();
+    drawHUD();
+    if(mode==='shoot') drawShootMode();
+  }
+
+  // --- Drawing Functions ---
+  function drawGround(){ ctx.fillStyle='#6b7280'; ctx.fillRect(0,H-20,W,20); }
+
+  function drawPlayer(){
+    const pb=playerBounds();
+    ctx.fillStyle=player.color; ctx.fillRect(pb.x,pb.y,pb.w,pb.h);
+    ctx.fillStyle='#fff'; ctx.fillRect(pb.x+pb.w-10,pb.y+8,6,6);
+    const t=frame/6; const legOffset=Math.sin(t)*6;
+    if (mode === 'run' && player.onGround) {
+        ctx.fillRect(pb.x+6,pb.y+pb.h-6 + legOffset,8,6);
+        ctx.fillRect(pb.x+pb.w-16,pb.y+pb.h-6 - legOffset,8,6);
+    }
+    ctx.fillStyle=player.color; ctx.beginPath(); ctx.moveTo(pb.x,pb.y); ctx.lineTo(pb.x+6,pb.y-10); ctx.lineTo(pb.x+12,pb.y); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(pb.x+pb.w-12,pb.y); ctx.lineTo(pb.x+pb.w-6,pb.y-10); ctx.lineTo(pb.x+pb.w,pb.y); ctx.fill();
+  }
+
+  function drawObstacles(){
+    for(const o of obstacles){
+      if(o.type === 'plant'){
+        ctx.fillStyle = '#7a5c3b'; ctx.fillRect(o.x, o.y + o.h*0.5, o.w, o.h*0.5);
+        ctx.fillStyle = '#0f9d58'; ctx.beginPath();
+        ctx.ellipse(o.x + o.w/2, o.y + o.h*0.35, o.w*0.9, o.h*0.6, 0, 0, Math.PI*2); ctx.fill();
+      } else if(o.type === 'bird'){
+        ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.ellipse(o.x + o.w/2, o.y + o.h/2, o.w/2, o.h/2, 0, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#0b1220'; ctx.beginPath(); ctx.moveTo(o.x + o.w/2, o.y + o.h/2); ctx.lineTo(o.x + o.w, o.y); ctx.lineTo(o.x + o.w, o.y + o.h); ctx.fill();
+      }
+    }
+  }
+
+  function drawSharks() {
+    for(const s of sharks) {
+        ctx.fillStyle = '#1f2937';
+        ctx.fillRect(s.x, s.y, s.w, s.h);
+    }
+  }
+
+  function drawParticles(){ for(const p of particles){ ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(p.x,p.y,3,3); } }
+  
+  function drawScorePopups() {
+    for (const p of scorePopups) {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, p.life / 60);
+        ctx.fillStyle = p.color;
+        ctx.font = 'bold 16px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(p.text, p.x, p.y);
+        ctx.restore();
+    }
+  }
+
+  function drawGoldOrb(){
+    if(!goldOrb) return;
+    ctx.save(); ctx.shadowColor="gold"; ctx.shadowBlur=20+Math.sin(goldOrb.glow)*10; ctx.fillStyle="gold";
+    ctx.beginPath(); ctx.arc(goldOrb.x,goldOrb.y,goldOrb.r,0,Math.PI*2); ctx.fill(); ctx.restore();
+  }
+
+  function drawShootMode(){
+    const vw = 320, vh = 200;
+    const vx = W - vw - 12, vy = 12;
+    ctx.save();
+    ctx.fillStyle = '#0b1220'; ctx.globalAlpha = 0.85; ctx.fillRect(vx-6, vy-6, vw+12, vh+12);
+    ctx.globalAlpha = 1.0;
+    ctx.fillStyle = '#071023'; ctx.fillRect(vx, vy, vw, vh);
+    shootEnemies.forEach(e=>{
+      const ex = vx + (e.x / W) * vw;
+      const ey = vy + (e.y / H) * vh;
+      ctx.fillStyle = '#ff4444';
+      ctx.fillRect(ex, ey, Math.max(6, e.w/ (W/vw) ), Math.max(6, e.h / (H/vh)));
+    });
+    bullets.forEach(b=>{
+      const bx = vx + (b.x / W) * vw;
+      const by = vy + (b.y / H) * vh;
+      ctx.fillStyle = '#ffff77'; ctx.fillRect(bx, by, 4, 4);
+    });
+    const px = vx + 24, py = vy + (player.y / H) * vh;
+    ctx.fillStyle = player.color; ctx.fillRect(px, py, 18, 18);
+    ctx.fillStyle = '#fff'; ctx.font='13px monospace';
+    ctx.fillText('Shoot Mini-Game', vx+8, vy+16);
+    ctx.fillText('Time: ' + Math.ceil(shootTimer/60) + 's', vx+8, vy+36);
+    ctx.restore();
+  }
+
+  function drawHUD(){
+    ctx.fillStyle='#0f172a'; ctx.font='18px monospace';
+    ctx.fillText('Score: '+score, 20, 30);
+    ctx.fillText('High: '+highScore, 20, 52);
+    if(mode === 'water') {
+        ctx.fillStyle = 'blue';
+        ctx.fillText('OCEAN MODE', W/2 - 50, 30);
+    }
+    if(!running){ ctx.fillStyle='rgba(15,23,42,0.9)'; ctx.fillRect(W/2-160,H/2-36,320,72);
+      ctx.fillStyle='#fff'; ctx.font='20px Arial'; ctx.fillText('Game Over',W/2-54,H/2-6);
+      ctx.font='14px Arial'; ctx.fillText('按 R 鍵重新開始', W/2-68,H/2+20);
+    }
+  }
+
+  // --- Main Loop ---
+  function loop(){
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener('blur',()=>{ running=false; });
+
+  reset();
+  loop();
+
+})();
+</script>
+</body>
+</html>
